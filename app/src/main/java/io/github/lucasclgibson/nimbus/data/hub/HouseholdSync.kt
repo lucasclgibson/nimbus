@@ -108,6 +108,7 @@ class HouseholdSync(
             val sid = stableId(p)
             val v = JSONObject().put("name", p.name).put("type", p.type).put("url", p.url).put("username", p.username)
                 .put("password", p.password).put("epgUrl", p.epgUrl).put("userAgent", p.userAgent).put("outputFormat", p.outputFormat)
+                .put("order", p.sortOrder)
             section("pl").put(sid, v.put("t", lastT("pl", sid, v)))
         }
         // favourites
@@ -232,6 +233,8 @@ class HouseholdSync(
                             username = item.optString("username"), password = item.optString("password"),
                             epgUrl = item.optString("epgUrl"), userAgent = item.optString("userAgent"),
                             outputFormat = item.optString("outputFormat", "ts"),
+                            // Older versions don't send an order: after the ones we have.
+                            sortOrder = if (item.has("order")) item.optInt("order") else db.playlists().all().size,
                         )
                     )
                     // Its channel groups exist once it has loaded: sync again then, so hidden ones hide straight away.
@@ -244,9 +247,11 @@ class HouseholdSync(
                         name = item.optString("name", p.name), password = item.optString("password", p.password),
                         epgUrl = item.optString("epgUrl", p.epgUrl), userAgent = item.optString("userAgent", p.userAgent),
                         outputFormat = item.optString("outputFormat", p.outputFormat),
+                        sortOrder = item.optInt("order", p.sortOrder),
                     )
                     if (updated != p) {
                         db.playlists().update(updated)
+                        if (updated.sortOrder != p.sortOrder) contentChanged = true
                         if (updated.password != p.password || updated.epgUrl != p.epgUrl) sync.sync(localPid)
                         changes++
                     }

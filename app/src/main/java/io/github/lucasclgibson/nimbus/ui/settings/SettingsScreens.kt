@@ -16,10 +16,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.ArrowUpward
 import io.github.lucasclgibson.nimbus.ui.components.PinDialog
 import io.github.lucasclgibson.nimbus.data.repo.Parental
 import androidx.compose.material.icons.rounded.LockOpen
@@ -169,10 +173,23 @@ private fun SettingsContent() {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             item { SectionTitle("Playlists") }
+            if (playlists.size > 1) item(key = "order-hint") {
+                Text("Use ↑ and ↓ to choose the order: the first playlist's channels and groups come first in the TV guide.", style = T.Small, color = C.TextDim)
+            }
             items(playlists, key = { it.id }) { p ->
                 val s = status[p.id]
+                val reveal = remember { BringIntoViewRequester() }
+                // Up/down: the order decides whose channels and groups come first in the guide. The card moves
+                // with focus still on the button, so pressing again keeps moving it.
+                fun move(delta: Int) = scope.launch {
+                    if (app.movePlaylist(p.id, delta)) {
+                        repeat(2) { androidx.compose.runtime.withFrameNanos { } }
+                        reveal.bringIntoView()
+                    }
+                }
                 Row(
-                    Modifier.fillMaxWidth().background(C.Panel, RoundedCornerShape(14.dp)).padding(18.dp),
+                    Modifier.animateItem().bringIntoViewRequester(reveal)
+                        .fillMaxWidth().background(C.Panel, RoundedCornerShape(14.dp)).padding(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
@@ -197,6 +214,10 @@ private fun SettingsContent() {
                         if (extra.isNotEmpty()) Text(extra.joinToString(" · "), style = T.Small, color = C.TextMute)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (playlists.size > 1) {
+                            PillButton("", { move(-1) }, icon = Icons.Rounded.ArrowUpward, compact = true)
+                            PillButton("", { move(1) }, icon = Icons.Rounded.ArrowDownward, compact = true)
+                        }
                         PillButton("Refresh", { app.sync.sync(p.id) }, icon = Icons.Rounded.Refresh, compact = true)
                         PillButton("Edit", { nav.push(Dest.PlaylistForm(p.type, p.id)) }, icon = Icons.Rounded.Edit, compact = true)
                         PillButton("", { confirmDelete = p }, icon = Icons.Rounded.Delete, compact = true)

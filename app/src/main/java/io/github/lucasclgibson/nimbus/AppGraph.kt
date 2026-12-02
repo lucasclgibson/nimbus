@@ -49,6 +49,23 @@ class AppGraph(context: Context) {
         return id
     }
 
+    /**
+     * Move a playlist [delta] places up (-) or down (+) the list. The order decides which playlist's channels and
+     * groups come first in the guide, and is shared with the other TVs in the house.
+     * @return whether it moved
+     */
+    suspend fun movePlaylist(id: Long, delta: Int): Boolean {
+        val ids = db.playlists().all().map { it.id }.toMutableList()
+        val from = ids.indexOf(id)
+        val to = (from + delta).coerceIn(0, ids.lastIndex)
+        if (from < 0 || to == from) return false
+        ids.add(to, ids.removeAt(from))
+        db.playlists().reorder(ids)
+        sync.contentVersion.value++
+        household.syncSoon()
+        return true
+    }
+
     suspend fun updatePlaylist(p: PlaylistEntity, resync: Boolean) {
         db.playlists().update(p)
         if (resync) sync.sync(p.id)

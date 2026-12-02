@@ -6,6 +6,12 @@ All notable changes to Nimbus are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Put your playlists in the order you like with the ↑ and ↓ buttons in Settings: the first playlist's channels
+  and groups come first in the TV guide, and in the film and series categories. The order is shared with the
+  other TVs in the house.
+
 ### Fixed
 
 - Live TV no longer gets stuck replaying the same 20–30 seconds. When a provider's connection drops, many send

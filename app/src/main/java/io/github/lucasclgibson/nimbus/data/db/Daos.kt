@@ -30,16 +30,31 @@ interface PlaylistDao {
     @Query("UPDATE playlists SET status = :status WHERE id = :id")
     suspend fun setStatus(id: Long, status: String)
 
+    @Query("UPDATE playlists SET sortOrder = :order WHERE id = :id")
+    suspend fun setOrder(id: Long, order: Int)
+
+    /** Number the playlists 0, 1, 2… in the order of [ids]. */
+    @Transaction
+    suspend fun reorder(ids: List<Long>) {
+        ids.forEachIndexed { i, id -> setOrder(id, i) }
+    }
+
     @Query("DELETE FROM playlists WHERE id = :id")
     suspend fun delete(id: Long)
 }
 
 @Dao
 interface CategoryDao {
-    @Query("SELECT * FROM categories WHERE kind = :kind ORDER BY playlistId, sortOrder")
+    @Query(
+        """SELECT g.* FROM categories g JOIN playlists p ON p.id = g.playlistId
+           WHERE g.kind = :kind ORDER BY p.sortOrder, g.playlistId, g.sortOrder"""
+    )
     fun observe(kind: Int): Flow<List<CategoryEntity>>
 
-    @Query("SELECT * FROM categories WHERE kind = :kind ORDER BY playlistId, sortOrder")
+    @Query(
+        """SELECT g.* FROM categories g JOIN playlists p ON p.id = g.playlistId
+           WHERE g.kind = :kind ORDER BY p.sortOrder, g.playlistId, g.sortOrder"""
+    )
     suspend fun all(kind: Int): List<CategoryEntity>
 
     @Query("SELECT * FROM categories WHERE playlistId = :pid AND kind = :kind")
@@ -67,14 +82,16 @@ interface ChannelDao {
     @Query(
         """SELECT c.* FROM channels c JOIN categories g
            ON g.playlistId = c.playlistId AND g.kind = 0 AND g.categoryId = c.categoryId
-           WHERE g.hidden = 0 ORDER BY c.playlistId, c.sortOrder"""
+           JOIN playlists p ON p.id = c.playlistId
+           WHERE g.hidden = 0 ORDER BY p.sortOrder, c.playlistId, c.sortOrder"""
     )
     suspend fun allVisible(): List<ChannelEntity>
 
     @Query(
         """SELECT c.* FROM channels c JOIN categories g
            ON g.playlistId = c.playlistId AND g.kind = 0 AND g.categoryId = c.categoryId
-           WHERE g.hidden = 0 ORDER BY c.playlistId, c.sortOrder LIMIT :limit"""
+           JOIN playlists p ON p.id = c.playlistId
+           WHERE g.hidden = 0 ORDER BY p.sortOrder, c.playlistId, c.sortOrder LIMIT :limit"""
     )
     suspend fun allVisibleLimited(limit: Int): List<ChannelEntity>
 
@@ -100,8 +117,9 @@ interface ChannelDao {
     @Query(
         """SELECT c.* FROM channels c JOIN categories g
            ON g.playlistId = c.playlistId AND g.kind = 0 AND g.categoryId = c.categoryId
+           JOIN playlists p ON p.id = c.playlistId
            WHERE g.hidden = 0 AND c.name LIKE '%' || :q || '%'
-           ORDER BY CASE WHEN c.name LIKE :q || '%' THEN 0 WHEN c.name LIKE '% ' || :q || '%' THEN 1 ELSE 2 END, c.playlistId, c.sortOrder LIMIT :limit"""
+           ORDER BY CASE WHEN c.name LIKE :q || '%' THEN 0 WHEN c.name LIKE '% ' || :q || '%' THEN 1 ELSE 2 END, p.sortOrder, c.playlistId, c.sortOrder LIMIT :limit"""
     )
     suspend fun search(q: String, limit: Int): List<ChannelEntity>
 
@@ -109,8 +127,9 @@ interface ChannelDao {
     @Query(
         """SELECT c.* FROM channels c JOIN categories g
            ON g.playlistId = c.playlistId AND g.kind = 0 AND g.categoryId = c.categoryId
+           JOIN playlists p ON p.id = c.playlistId
            WHERE g.hidden = 0 AND (c.name LIKE :q || '%' OR c.name LIKE '% ' || :q || '%')
-           ORDER BY CASE WHEN c.name LIKE :q || '%' THEN 0 WHEN c.name LIKE '% ' || :q || '%' THEN 1 ELSE 2 END, c.playlistId, c.sortOrder LIMIT :limit"""
+           ORDER BY CASE WHEN c.name LIKE :q || '%' THEN 0 WHEN c.name LIKE '% ' || :q || '%' THEN 1 ELSE 2 END, p.sortOrder, c.playlistId, c.sortOrder LIMIT :limit"""
     )
     suspend fun searchPrefix(q: String, limit: Int): List<ChannelEntity>
 
