@@ -6,6 +6,8 @@ All notable changes to Nimbus are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-02
+
 ### Added
 
 - Put your playlists in the order you like with the ↑ and ↓ buttons in Settings: the first playlist's channels
