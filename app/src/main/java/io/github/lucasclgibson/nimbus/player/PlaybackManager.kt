@@ -326,15 +326,27 @@ class PlaybackManager(
         ring = null
     }
 
+    /**
+     * The clock of the live recording that stopped last: a restart of the same channel (after a stall, an error,
+     * a quick zap back) skips whatever the provider sends again of what was already shown.
+     */
+    private var lastClock: Triple<String, Map<Int, Long>, Long>? = null
+
+    private fun closeRecording(r: LiveRecording) {
+        r.close()
+        if (!r.isArchive) lastClock = Triple(r.url, r.seenClock(), SystemClock.elapsedRealtime())
+    }
+
     /** The recording for this stream, (re)starting it if needed. Null if there's no memory for a buffer. */
     private fun recordingFor(src: Source): LiveRecording? {
         val r = recording
         if (r != null && r.url == src.url && r.healthy) return r
-        r?.close() // cancels its connection first: one-connection accounts need the old stream gone
+        r?.let { closeRecording(it) } // cancels its connection first: one-connection accounts need the old stream gone
         recording = null
         val store = ringStore() ?: return null
         runCatching { wifiLock?.acquire() }
-        return LiveRecording(store, liveHttp, src.url, src.userAgent, src.referrer).also { rec ->
+        val carried = lastClock?.takeIf { it.first == src.url && SystemClock.elapsedRealtime() - it.third < CARRY_CLOCK_MS }?.second
+        return LiveRecording(store, liveHttp, src.url, src.userAgent, src.referrer, carriedClock = carried.orEmpty()).also { rec ->
             rec.onNewSegment = { seg ->
                 // A reconnect or a clock jump: queue the new stretch as the next playlist item.
                 mainHandler.post {
@@ -350,7 +362,7 @@ class PlaybackManager(
     }
 
     private fun stopRecording() {
-        recording?.close()
+        recording?.let { closeRecording(it) }
         recording = null
         runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
         pendingLiveOffset = null
@@ -941,6 +953,10 @@ class PlaybackManager(
     private val loadErrorPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
         override fun getRetryDelayMsFor(loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
             val e = loadErrorInfo.exception
+            // The recording has stopped (it already retried) or moved past where we are. ExoPlayer would "retry"
+            // by loading the recording again from the start of this part: the same stretch, over and over.
+            // Fatal instead: what's buffered plays out, then handleError starts afresh.
+            if (e is LiveRecording.StoppedException || e is LiveRecording.OverwrittenException) return C.TIME_UNSET
             if (e is HttpDataSource.InvalidResponseCodeException && e.responseCode in 400..499 && e.responseCode != 408 && e.responseCode != 429) {
                 return C.TIME_UNSET
             }
@@ -1221,14 +1237,16 @@ class PlaybackManager(
     private fun handleError(e: PlaybackException) {
         val src = current ?: return
         Log.w(TAG, "playback error ${e.errorCodeName} for ${src.url.substringBefore('?')}", e)
+        // A recording that stopped: what stopped it.
+        val cause = e.cause.let { (it as? LiveRecording.StoppedException)?.cause ?: it }
         if (src.archive) {
-            if (e.cause is LiveRecording.NotTsException) {
+            if (cause is LiveRecording.NotTsException) {
                 val s = _session.value as? Session.Catchup ?: return
                 Log.i(TAG, "catch-up archive isn't MPEG-TS – streaming it directly")
                 playCatchupDirect(s.channel, s.zapList, s.title, s.progStart, s.progEnd, lastCatchupContent.takeIf { it > 0 } ?: s.streamStart)
                 return
             }
-            val code = (e.cause as? io.github.lucasclgibson.nimbus.core.HttpStatusException)?.code
+            val code = (cause as? io.github.lucasclgibson.nimbus.core.HttpStatusException)?.code
             if ((code != null && code in 400..499 && code != 408) || retries >= 6) {
                 _state.update { it.copy(retrying = false, error = describe(e, code)) }
                 return
@@ -1259,7 +1277,7 @@ class PlaybackManager(
             exo?.prepare()
             return
         }
-        if (e.cause is LiveRecording.OverwrittenException) {
+        if (cause is LiveRecording.OverwrittenException) {
             // Paused longer than the buffer holds: carry on from the oldest part still buffered.
             recording?.let {
                 pendingLiveOffset = it.oldestOffset
@@ -1268,8 +1286,8 @@ class PlaybackManager(
             prepare(src, 0)
             return
         }
-        val http = (e.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-            ?: (e.cause as? io.github.lucasclgibson.nimbus.core.HttpStatusException)?.code
+        val http = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            ?: (cause as? io.github.lucasclgibson.nimbus.core.HttpStatusException)?.code
         val permanent = http != null && http in 400..499 && http != 408 && http != 429
         val max = if (src.isLive) 30 else 6
         // Archive/VOD 4xx answers don't change on retry; live streams sometimes 404 briefly while switching.
@@ -1470,6 +1488,8 @@ class PlaybackManager(
 
     companion object {
         private const val TAG = "NimbusPlayer"
+        /** A restarted live recording skips repeats of what the last one recorded, if it stopped this recently. */
+        private const val CARRY_CLOCK_MS = 60_000L
         /** How long a new stream waits for its frame rate before playing anyway. */
         private const val FPS_WAIT_MS = 4_000L
         private const val LIVE_FPS_WAIT_MS = 2_500L

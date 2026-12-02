@@ -6,6 +6,16 @@ All notable changes to Nimbus are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Live TV no longer gets stuck replaying the same 20–30 seconds. When a provider's connection drops, many send
+  the last seconds again on reconnecting (and one whose own source has stalled sends the same stretch every
+  time): Nimbus now skips what it has already shown and carries on from the next complete picture, also after it
+  restarts a stalled channel.
+- When a live channel can't be recovered (it keeps dropping, or the provider refuses it), Nimbus plays what it
+  has buffered and then reconnects or says what's wrong, instead of looping the last part of the buffer.
+- Pausing live TV for longer than the buffer holds now carries on from the oldest part still buffered, as intended.
+
 ## [0.3.2] - 2026-11-12
 
 ### Fixed

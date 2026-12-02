@@ -141,6 +141,8 @@ class LiveRecording(
     private val userAgent: String,
     private val referrer: String,
     private val archive: ArchivePlan? = null,
+    /** Live: the last timestamps shown from this channel by a recording just before this one (see [seenClock]). */
+    carriedClock: Map<Int, Long> = emptyMap(),
 ) {
     private val lock = Object()
     private val capacity = store.capacity
@@ -243,6 +245,25 @@ class LiveRecording(
     private val clock = TsTimeline()
     private var clockBase = 0L
     private var videoPid = -1
+
+    // Live: the newest timestamp recorded on each stream, across connections (and carried over from the
+    // recording before, after a restart). A reconnect that sends again what we already have is trimmed to it.
+    private val seen = java.util.concurrent.ConcurrentHashMap<Int, Long>(carriedClock)
+
+    /** Live: the newest timestamp recorded on each stream, for a recording that takes over from this one. */
+    fun seenClock(): Map<Int, Long> = HashMap(seen)
+
+    /** Live: reconnects that sent again what we had, and how much was skipped. */
+    @Volatile var repeatsTrimmed = 0
+        private set
+    @Volatile var repeatedBytes = 0L
+        private set
+
+    private fun noteSeen(pid: Int, ts: Long) {
+        val prev = seen[pid]
+        // Frames a little out of order don't move it back; a real jump (new clock) does.
+        if (prev == null || Ts.delta(ts, prev) !in -90_000L..0L) seen[pid] = ts
+    }
 
     // The last packets recorded, to find the exact place to carry on in a repeat of the same data.
     private val tail = ByteArray(TAIL_PACKETS * Ts.PACKET)
@@ -427,7 +448,13 @@ class LiveRecording(
      * spliced in – exactly, if the server repeats the same bytes; else just after the last frame we have
      * (same timestamps); else at [skipUntil] by programme time.
      */
-    private enum class Phase { FIND_ENTRY, SPLICE, RECORD }
+    private enum class Phase {
+        FIND_ENTRY, SPLICE, RECORD,
+        /** Live reconnect: deciding whether the response starts with what we already have. */
+        LIVE_JOIN,
+        /** Live reconnect: dropping what we already have, up to the first keyframe after it. */
+        LIVE_SKIP,
+    }
 
     private fun fetch(reqUrl: String, contentBase: Long, skipUntil: Long) {
         val request = Request.Builder().url(reqUrl).header("User-Agent", userAgent)
@@ -443,8 +470,18 @@ class LiveRecording(
             var phase = when {
                 resuming -> Phase.SPLICE
                 archive != null -> Phase.FIND_ENTRY
+                // Many providers open a connection with a burst of the last 10–30 s they sent – and one whose
+                // own source has stalled sends the same stretch on every reconnect. Never play it twice.
+                seen.isNotEmpty() -> Phase.LIVE_JOIN
                 else -> Phase.RECORD
             }
+            // Live reconnect bookkeeping: offsets within this response, and the packets just skipped (a keyframe
+            // is only recognised a few packets after it starts).
+            var respBase = 0L
+            var resume = 0
+            var overlapMs = 0L
+            var skipped = 0L
+            val history = if (phase == Phase.LIVE_JOIN) PacketHistory(HISTORY_PACKETS) else null
             // Programme time in this response until we're recording for good (it may contain jumps itself).
             val here = TsTimeline()
             var hereBase = contentBase
@@ -484,16 +521,26 @@ class LiveRecording(
                     }
                 }
                 if (isTs == false) {
+                    if (phase == Phase.LIVE_JOIN) {
+                        phase = Phase.RECORD
+                        beginStretch(now())
+                    }
                     emit(buf, 0, have)
                     have = 0
                     continue
                 }
                 var from = 0
-                var p = 0
+                var p = resume
+                resume = 0
                 while (p + Ts.PACKET <= have) {
                     if (buf[p] != Ts.SYNC) {
                         // Out of step with the packets (a stream that starts mid-packet, or a join in the
                         // server's data that isn't on a packet boundary): find the next real packet start.
+                        if (phase == Phase.LIVE_JOIN && from < p) {
+                            // Packets kept while deciding, then a break in them: record them after all.
+                            phase = Phase.RECORD
+                            beginStretch(now())
+                        }
                         if (phase == Phase.RECORD) record(buf, from, p - from)
                         val q = Ts.findSync(buf, p, have)
                         if (q < 0) {
@@ -512,8 +559,84 @@ class LiveRecording(
                     }
                     val ts = Ts.pesTimestamp(buf, p)
                     val pid = if (ts >= 0) Ts.pid(buf, p) else -1
+                    if (phase == Phase.LIVE_JOIN) {
+                        val prev = if (ts >= 0) seen[pid] else null
+                        if (prev == null) {
+                            // Stream map and the like, before anything we can compare: kept in case we record from here.
+                            if (Ts.pid(buf, p) != keys.videoPid) keys.feed(buf, p, -1)
+                            p += Ts.PACKET
+                            continue
+                        }
+                        val d = Ts.delta(ts, prev)
+                        if (keys.mapChanges != mapChangesSeen) {
+                            // A stream map read while deciding: it's this response's own, already at its start.
+                            mapChangesSeen = keys.mapChanges
+                            Log.i(TAG, "video: pid ${keys.videoPid}, ${TsKeyframes.codecName(keys.streamType)}")
+                        }
+                        if (d > 0 || d < -MAX_LIVE_OVERLAP_MS * 90) {
+                            // New programme (or a different clock): record the whole response, as always.
+                            phase = Phase.RECORD
+                            beginStretch(now())
+                        } else {
+                            phase = Phase.LIVE_SKIP
+                            overlapMs = -d / 90
+                            from = p
+                        }
+                    }
+                    if (phase == Phase.LIVE_SKIP) {
+                        val pos = respBase + p
+                        history!!.push(buf, p, pos)
+                        val verdict = keys.feed(buf, p, pos)
+                        val vpid = keys.videoPid
+                        val seenVideo = if (vpid >= 0) seen[vpid] else null
+                        var startAt = -1L
+                        var onKey = false
+                        if (seenVideo == null) {
+                            // No video to start on: carry on from the first new frame of anything.
+                            if (ts >= 0 && seen[pid].let { it == null || Ts.delta(ts, it) > 0 }) startAt = pos
+                        } else if (verdict == TsKeyframes.KEY && Ts.delta(keys.decidedTs, seenVideo) > 0) {
+                            startAt = keys.decidedOffset
+                            onKey = true
+                        } else if (ts >= 0 && pid == vpid && Ts.delta(ts, seenVideo) > LIVE_SKIP_GIVE_UP_MS * 90) {
+                            // Seconds of new picture and no keyframe recognised: don't wait any longer.
+                            startAt = pos
+                        }
+                        if (startAt >= 0 && history.has(startAt)) {
+                            phase = Phase.RECORD
+                            beginStretch(now())
+                            val keyOffset = written
+                            val tail = history.from(startAt)
+                            var q = 0
+                            while (q < tail.size) {
+                                val t = Ts.pesTimestamp(tail, q)
+                                if (t >= 0) noteSeen(Ts.pid(tail, q), t)
+                                q += Ts.PACKET
+                            }
+                            skipped -= pos - startAt // counted as skipped while we looked; recorded after all
+                            record(tail, 0, tail.size)
+                            if (onKey) {
+                                clock.check(vpid, keys.decidedTs)
+                                addSeekPoint(clockBase, keyOffset)
+                            }
+                            mapChangesSeen = keys.mapChanges
+                            keys.psi?.let { m -> synchronized(lock) { segments.last().let { if (it.map == null) it.map = m } } }
+                            repeatsTrimmed++
+                            repeatedBytes += skipped
+                            Log.i(
+                                TAG, "live: the reconnect sent ${"%.1f".format(overlapMs / 1000.0)} s we already had – " +
+                                    "skipped ${skipped shr 10} KB, carrying on from the ${if (onKey) "next keyframe" else "next new frame"}"
+                            )
+                            p += Ts.PACKET
+                            from = p
+                            continue
+                        }
+                        skipped += Ts.PACKET
+                        p += Ts.PACKET
+                        from = p
+                        continue
+                    }
                     var at = 0L
-                    if (ts >= 0 && (phase != Phase.RECORD || provisional)) {
+                    if (ts >= 0 && archive != null && (phase != Phase.RECORD || provisional)) {
                         if (!here.check(pid, ts)) {
                             hereBase += here.elapsedMs
                             here.reset()
@@ -587,6 +710,7 @@ class LiveRecording(
                     }
                     if (ts >= 0) {
                         if (videoPid < 0 && Ts.startsVideo(buf, p)) videoPid = pid
+                        if (archive == null) noteSeen(pid, ts)
                         val prevTs = clock.lastTs(pid)
                         if (!clock.check(pid, ts)) {
                             val jumpMs = if (prevTs != null) Ts.delta(ts, prevTs) / 90 else 0
@@ -667,6 +791,11 @@ class LiveRecording(
                     keys.psi?.let { m -> synchronized(lock) { segments.last().let { if (it.map == null) it.map = m } } }
                     p += Ts.PACKET
                 }
+                if (phase == Phase.LIVE_JOIN && have - from > buf.size / 2) {
+                    // Nothing to compare in all this: record it, as always.
+                    phase = Phase.RECORD
+                    beginStretch(now())
+                }
                 if (phase == Phase.RECORD) {
                     record(buf, from, p - from)
                     if (archive != null) {
@@ -674,8 +803,12 @@ class LiveRecording(
                         if (reached > recordedUpTo) recordedUpTo = reached
                     }
                 }
-                System.arraycopy(buf, p, buf, 0, have - p)
-                have -= p
+                // Still deciding: keep what's been looked at, in case it's recorded after all.
+                val keep = if (phase == Phase.LIVE_JOIN) from else p
+                System.arraycopy(buf, keep, buf, 0, have - keep)
+                have -= keep
+                respBase += keep
+                resume = p - keep
             }
         }
     }
@@ -705,6 +838,31 @@ class LiveRecording(
             }
             seekStart = 0
             seekCount = k
+        }
+    }
+
+    /** The last packets of a response, with their offsets in it. */
+    private class PacketHistory(private val size: Int) {
+        private val data = ByteArray(size * Ts.PACKET)
+        private val offsets = LongArray(size)
+        private var count = 0
+        private var start = 0
+
+        fun push(b: ByteArray, p: Int, offset: Long) {
+            val i = (start + count) % size
+            System.arraycopy(b, p, data, i * Ts.PACKET, Ts.PACKET)
+            offsets[i] = offset
+            if (count < size) count++ else start = (start + 1) % size
+        }
+
+        fun has(offset: Long): Boolean = (0 until count).any { offsets[(start + it) % size] == offset }
+
+        /** The packets from [offset] (one that [has]) to the newest, back to back. */
+        fun from(offset: Long): ByteArray {
+            val first = (0 until count).first { offsets[(start + it) % size] == offset }
+            val out = ByteArray((count - first) * Ts.PACKET)
+            for (k in first until count) System.arraycopy(data, ((start + k) % size) * Ts.PACKET, out, (k - first) * Ts.PACKET, Ts.PACKET)
+            return out
         }
     }
 
@@ -1019,7 +1177,7 @@ class LiveRecording(
         if (closed) return C.RESULT_END_OF_INPUT
         val w = written
         if (position >= w) {
-            error?.let { throw it }
+            error?.let { throw StoppedException(it) }
             return C.RESULT_END_OF_INPUT
         }
         if (position < w - capacity + safety / 2) throw OverwrittenException()
@@ -1046,6 +1204,13 @@ class LiveRecording(
 
     class OverwrittenException : IOException("Paused for longer than the live buffer holds")
 
+    /**
+     * The recording has stopped for good with [cause] (it has already retried what it could). The player must
+     * treat it as fatal: ExoPlayer "retries" a live stream of unknown length by loading it again from the start,
+     * which for a recording means playing the same stretch over and over.
+     */
+    class StoppedException(override val cause: IOException) : IOException(cause.message, cause)
+
     /** The archive isn't plain MPEG-TS, so it can't be recorded – it's played directly instead. */
     class NotTsException : IOException("The archive isn't an MPEG-TS stream")
 
@@ -1060,6 +1225,12 @@ class LiveRecording(
         private const val MAX_LEAD_BYTES = 32L shl 20
         private const val SEEK_POINTS = 8192
         private const val AHEAD_SHARE = 60L
+        /** Live reconnects: a repeat of at most this much of what we have is skipped (more is a different clock). */
+        private const val MAX_LIVE_OVERLAP_MS = 60_000L
+        /** Live reconnects: start without a keyframe once this much new picture has gone by without one. */
+        private const val LIVE_SKIP_GIVE_UP_MS = 10_000L
+        /** Packets kept while skipping, to start on a keyframe recognised a little after it began. */
+        private const val HISTORY_PACKETS = 512
 
         private fun hhmmss(ms: Long): String =
             java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss").format(java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()))
